@@ -4,9 +4,13 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ANE_DIR="$SCRIPT_DIR/../package/BaldurANE"
+ANE_DIR="$SCRIPT_DIR/../package/NativeANE"
 OUT_DIR=${1:-"$SCRIPT_DIR/../out/ane-userspace"}
 mkdir -p "$OUT_DIR"
+prefix=baldur
+case "${0##*/}" in
+    build-native-ane-daemon.sh) prefix=native ;;
+esac
 
 clang++ -std=c++20 -arch arm64 -O2 -fobjc-arc -Wall -Wextra \
     -I"$ANE_DIR" \
@@ -17,14 +21,14 @@ clang++ -std=c++20 -arch arm64 -O2 -fobjc-arc -Wall -Wextra \
     -framework CoreFoundation \
     -framework IOKit \
     -framework IOSurface \
-    -o "$OUT_DIR/baldur-aned"
+    -o "$OUT_DIR/$prefix-aned"
 
-codesign -f -s - --pagesize 16384 "$OUT_DIR/baldur-aned"
-echo "Built $OUT_DIR/baldur-aned"
+codesign -f -s - --pagesize 16384 "$OUT_DIR/$prefix-aned"
+echo "Built $OUT_DIR/$prefix-aned"
 
 clang++ -std=c++20 -arch arm64 -O2 -fobjc-arc -Wall -Wextra \
     "$ANE_DIR/BaldurANESession.mm" "$ANE_DIR/baldur_ane_compare.mm" \
     -framework Foundation -framework CoreML -framework IOKit -framework IOSurface \
-    -o "$OUT_DIR/baldur-ane-compare"
-codesign -f -s - --pagesize 16384 "$OUT_DIR/baldur-ane-compare"
-echo "Built $OUT_DIR/baldur-ane-compare"
+    -o "$OUT_DIR/$prefix-ane-compare"
+codesign -f -s - --pagesize 16384 "$OUT_DIR/$prefix-ane-compare"
+echo "Built $OUT_DIR/$prefix-ane-compare"

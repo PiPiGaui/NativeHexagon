@@ -21,10 +21,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
-#include "../package/BaldurCdsp/BaldurCdspAbi.h"
-#include "../package/BaldurCdsp/HexagonTarget.h"
+#include "../package/QcomCdsp/BaldurCdspAbi.h"
+#include "../package/QcomCdsp/HexagonTarget.h"
+#include "../package/QcomCdsp/QcomHtpDirect.h"
 
 #define AEE_SUCCESS      0
 #define AEE_EFAILED      1
@@ -241,13 +244,28 @@ load_htp_image(const char *name, struct baldur_host_image *im)
 }
 
 static int
+load_registered_htp(struct baldur_host_image *skel)
+{
+	char path[64];
+	static const char *const names[] = { "libqcom_htp_skel.so", "libbaldur_htp_skel.so" };
+	/* Search both names under the target first, then flat installations.
+	 * Do not hide corrupt or wrong-architecture files behind a fallback. */
+	for (unsigned flat = 0; flat < 2; ++flat) {
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+			snprintf(path, sizeof(path), "v%u/%s", g_target->arch, names[i]);
+			int rc = load_htp_image(flat ? names[i] : path, skel);
+			if (rc != AEE_ENOSUCH) return rc;
+		}
+	}
+	return AEE_ENOSUCH;
+}
+
+static int
 start_listener_locked(void)
 {
 	struct baldur_host_image skel, ggml;
 	char path[64];
-	snprintf(path, sizeof(path), "v%u/libbaldur_htp_skel.so", g_target->arch);
-	int ra = load_htp_image(path, &skel);
-	if (ra == AEE_ENOSUCH) ra = load_htp_image("libbaldur_htp_skel.so", &skel);
+	int ra = load_registered_htp(&skel);
 	snprintf(path, sizeof(path), "libggml-htp-v%u.so", g_target->arch);
 	int rb = load_htp_image(path, &ggml);
 	if (ra != AEE_SUCCESS && rb != AEE_SUCCESS) {
@@ -324,6 +342,33 @@ connected_target(const struct nh_target **target)
 	return rc;
 }
 
+static bool
+pd_closes(unsigned *closed)
+{
+    char buf[1024]={0};
+    size_t len=sizeof(buf)-1;
+    if (sysctlbyname("hw.qcom_cdsp_status",buf,&len,NULL,0)) {
+        len=sizeof(buf)-1;
+        if (sysctlbyname("hw.baldur_cdsp_status",buf,&len,NULL,0)) return false;
+    }
+    const char *p=strstr(buf," close=");
+    unsigned errors;
+    return p && sscanf(p," close=%u/%u",closed,&errors)==2;
+}
+
+static void
+wait_pd_close(unsigned before,bool known)
+{
+    const uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned now=before;
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start<6000000000ULL) {
+        if (known && pd_closes(&now) && now!=before) break;
+        usleep(100000);
+    }
+    fprintf(stderr,"CDSP: rejected CREATE, waited %llu ms for PD release, retrying once\n",
+            (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1000000));
+}
+
 static int
 ensure_attached_locked(void)
 {
@@ -344,7 +389,22 @@ ensure_attached_locked(void)
 
 		size_t outSz = sizeof(out);
 		const uint32_t sel = g_unsigned_pd ? BALDUR_CDSP_SEL_INIT_CREATE : BALDUR_CDSP_SEL_INIT_ATTACH;
+		const char *wait = getenv("NATIVE_HEXAGON_WAIT_IDLE");
+		const bool can_wait = g_unsigned_pd && wait && !strcmp(wait, "1");
+		unsigned before = 0;
+		bool known = can_wait && pd_closes(&before);
 		kern_return_t kr = IOConnectCallStructMethod(g_conn, sel, &req, sizeof(req), &out, &outSz);
+		/* An ANE client can retain the user PD for a five-second idle
+		 * window. Only isolated clients opting in to a blocking open
+		 * may retry a rejected CREATE. Never replay an invocation. */
+		if (can_wait &&
+		    kr == KERN_SUCCESS && outSz == sizeof(out) &&
+		    (uint32_t)out.dsp_retval == 0x80000421U) {
+			wait_pd_close(before,known);
+			memset(&out, 0, sizeof(out));
+			outSz = sizeof(out);
+			kr = IOConnectCallStructMethod(g_conn, sel, &req, sizeof(req), &out, &outSz);
+		}
 		if (kr != KERN_SUCCESS || outSz != sizeof(out) || out.dsp_retval != 0 || out.pd != req.pd) {
 			fprintf(stderr, "CDSP: attach/create failed sel=%u kr=0x%x rv=0x%x shell=%u attrs=%u\n",
 			        sel, (unsigned)kr, (unsigned)out.dsp_retval, req.file_size, req.attrs);
@@ -507,7 +567,7 @@ void rpcmem_free(void *po)
 	if (!po) return;
 	pthread_mutex_lock(&g_lock);
 	struct rpcmem_slot *s = find_rpcmem_by_ptr_locked(po);
-	if (s && g_conn != IO_OBJECT_NULL) {
+	if (s && s->va == po && g_conn != IO_OBJECT_NULL) {
 		if (!s->imported) {
 			(void)IOConnectUnmapMemory64(g_conn, s->handle, mach_task_self(),
 			                             (mach_vm_address_t)(uintptr_t)s->va);
@@ -617,6 +677,11 @@ int remote_handle_invoke(remote_handle h, uint32_t scalars, remote_arg *pra)
 
 	for (uint32_t i = 0U; i < nbufs; ++i) {
 		struct rpcmem_slot *s = find_rpcmem_by_ptr_locked(pra[i].buf.pv);
+		if (pra[i].buf.nLen > UINT32_MAX ||
+		    (s && pra[i].buf.nLen > s->size - ((uintptr_t)pra[i].buf.pv - (uintptr_t)s->va))) {
+			pthread_mutex_unlock(&g_lock);
+			return AEE_EBADPARM;
+		}
 		if (s && (((uintptr_t)pra[i].buf.pv - (uintptr_t)s->va) & 0xFFFU) == 0U) {
 			req.args[i].flags      = BALDUR_CDSP_ARG_DMA_HANDLE;
 			req.args[i].dma_handle = s->handle;
@@ -732,7 +797,7 @@ int remote_handle64_close(remote_handle64 h)
 }
 
 #ifdef BALDUR_HTP_SMOKE
-#include "../package/BaldurHTP/bh.h"
+#include "../package/QcomHtp/bh.h"
 int main(void)
 {
 	struct remote_rpc_control_unsigned_module cfg = { .domain = 3, .enable = 1 };
@@ -819,3 +884,46 @@ done:
 	return rc ? 1 : 0;
 }
 #endif
+
+/* Submit only to an already open v73 session. The caller owns three live
+ * rpcmem allocations. No implicit attach or fallback on dispatch failure. */
+int qcom_htp_direct_plan(uint64_t handle, const void *plan, size_t len,
+                         const void *x, const void *w, void *y)
+{
+    struct nh_direct_plan checked;
+    if (handle <= 2 || handle == 8 || handle > UINT32_MAX || !nh_direct_lower(plan, len, &checked))
+        return AEE_EBADPARM;
+    struct baldur_cdsp_invoke_req req = {0};
+    struct baldur_cdsp_invoke_out out = {0};
+    const void *buffers[] = {x,w,y};
+    req.handle = (uint32_t)handle;
+    req.sc = NH_DIRECT_SC;
+    req.nbufs = 4;
+    req.timeout_ms = 5000;
+    req.args[0].ptr = (uintptr_t)plan;
+    req.args[0].len = (uint32_t)len;
+    int rc = AEE_EBADPARM;
+    pthread_mutex_lock(&g_lock);
+    if (!g_attached || !g_target || g_target->arch != 73 || !g_listener_ready) goto done;
+    for (unsigned i=0;i<3;i++) {
+        struct rpcmem_slot *s = find_rpcmem_by_ptr_locked((void *)buffers[i]);
+        if (!s || s->size > UINT32_MAX) goto done;
+        uint64_t off = (uintptr_t)buffers[i] - (uintptr_t)s->va;
+        if (!nh_direct_range(s->iova,(uint32_t)s->size,off,checked.bytes[i],
+                             checked.bytes[i],s->imported,i==2)) goto done;
+        req.args[i+1].flags = BALDUR_CDSP_ARG_DMA_HANDLE;
+        req.args[i+1].dma_handle = s->handle;
+        req.args[i+1].len = checked.bytes[i];
+        req.args[i+1].ptr = off;
+    }
+    if (req.args[3].dma_handle == req.args[1].dma_handle ||
+        req.args[3].dma_handle == req.args[2].dma_handle) goto done;
+    size_t n = sizeof(out);
+    kern_return_t kr = IOConnectCallStructMethod(g_conn,BALDUR_CDSP_SEL_DIRECT_PLAN,
+                                                  &req,sizeof(req),&out,&n);
+    rc = kr == KERN_SUCCESS && n == sizeof(out) && !out.transport_rc ?
+         out.dsp_retval : AEE_EFAILED;
+done:
+    pthread_mutex_unlock(&g_lock);
+    return rc;
+}
