@@ -10,6 +10,12 @@
 #include <initializer_list>
 #include <unistd.h>
 
+#ifdef NATIVE_ANE_LOCAL_HTP
+// Standalone application build only. No kernel service registration.
+void *localChainCreate(NSData *,NSData *,size_t,size_t);
+bool localChainPredict(void *,const void *,void *);
+void localChainRelease(void *);
+#endif
 namespace {
 id failure(NSError **error, NSString *reason) {
     if (error) *error=[NSError errorWithDomain:@"BaldurANE" code:1
@@ -17,7 +23,7 @@ id failure(NSError **error, NSString *reason) {
     return nil;
 }
 
-IOSurfaceRef surface(size_t bytes) {
+[[maybe_unused]] IOSurfaceRef surface(size_t bytes) {
     return IOSurfaceCreate((__bridge CFDictionaryRef)@{
         (__bridge NSString *)kIOSurfaceWidth:@(bytes),
         (__bridge NSString *)kIOSurfaceHeight:@1,
@@ -30,13 +36,17 @@ IOSurfaceRef surface(size_t bytes) {
 size_t sizeFor(MLFeatureDescription *d) {
     MLMultiArrayConstraint *a=d.multiArrayConstraint;
     if (d.type!=MLFeatureTypeMultiArray || a.dataType!=MLMultiArrayDataTypeFloat16 ||
-        a.shape.count!=2 || a.shape[0].integerValue!=64) return 0;
+        a.shape.count!=2) return 0;
     NSInteger n=a.shape[1].integerValue;
-    return n>0 && n%64==0 && n<=BAN_PAYLOAD_CAP/128 ? 128*n : 0;
+    NSInteger m=a.shape[0].integerValue;
+    return m>0 && m<=64 && n>0 && n<=4096 && n<=BAN_PAYLOAD_CAP/(2*m) ? 2*m*n : 0;
 }
 }
 
 @implementation BaldurANESession {
+#ifdef NATIVE_ANE_LOCAL_HTP
+    void *_local;
+#endif
     id _model;
     io_connect_t _conn;
     IOSurfaceRef _in, _out;
@@ -54,7 +64,11 @@ size_t sizeFor(MLFeatureDescription *d) {
 - (instancetype)initWithURL:(NSURL *)url error:(NSError **)error {
     if (!(self=[super init])) return nil;
     MLModelConfiguration *config=[MLModelConfiguration new];
+#ifdef NATIVE_ANE_LOCAL_HTP
+    config.computeUnits=MLComputeUnitsCPUOnly; // metadata only
+#else
     config.computeUnits=MLComputeUnitsCPUAndNeuralEngine;
+#endif
     MLModel *ml=[MLModel modelWithContentsOfURL:url configuration:config error:error];
     if (!ml) return nil;
     NSDictionary *ins=ml.modelDescription.inputDescriptionsByName;
@@ -65,7 +79,7 @@ size_t sizeFor(MLFeatureDescription *d) {
     _output=outs.allKeys.firstObject;
     MLFeatureDescription *x=ins[_input], *y=outs[_output];
     if (!(_nx=sizeFor(x)) || !(_ny=sizeFor(y)))
-        return failure(error,@"Expected fixed 64-row FP16 matrices");
+        return failure(error,@"Expected fixed FP16 matrices fitting the payload");
     _inputShape=x.multiArrayConstraint.shape;
     _outputShape=y.multiArrayConstraint.shape;
     NSData *mil=[NSData dataWithContentsOfURL:[url URLByAppendingPathComponent:@"model.mil"]
@@ -74,6 +88,11 @@ size_t sizeFor(MLFeatureDescription *d) {
     NSData *w=[NSData dataWithContentsOfURL:[url URLByAppendingPathComponent:@"weights/weight.bin"]
                                     options:NSDataReadingMappedIfSafe error:error];
     if (!w) return nil;
+#ifdef NATIVE_ANE_LOCAL_HTP
+    _local=localChainCreate(mil,w,_nx,_ny);
+    if (!_local) return failure(error,@"Unsupported local HTP chain or unavailable device");
+    return self;
+#else
     static void *framework=dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine",RTLD_NOW);
     Class desc=NSClassFromString(@"_ANEInMemoryModelDescriptor");
     Class cls=NSClassFromString(@"_ANEInMemoryModel");
@@ -113,6 +132,7 @@ size_t sizeFor(MLFeatureDescription *d) {
     _request.inputBytes=(uint32_t)_nx;
     _request.outputBytes=(uint32_t)_ny;
     return self;
+#endif
 }
 
 - (id<MLFeatureProvider>)predictionFromFeatures:(id<MLFeatureProvider>)features error:(NSError **)error {
@@ -124,6 +144,10 @@ size_t sizeFor(MLFeatureDescription *d) {
                                             dataType:MLMultiArrayDataTypeFloat16 error:error];
     if (!b) return nil;
     @synchronized(self) {
+#ifdef NATIVE_ANE_LOCAL_HTP
+        if (!localChainPredict(_local,a.dataPointer,b.dataPointer))
+            return failure(error,@"Local HTP inference failed");
+#else
         if (IOSurfaceLock(_in,0,nullptr)) return failure(error,@"Input lock failed");
         memcpy(IOSurfaceGetBaseAddress(_in),a.dataPointer,_nx);
         IOSurfaceUnlock(_in,0,nullptr);
@@ -146,11 +170,15 @@ size_t sizeFor(MLFeatureDescription *d) {
         if (IOSurfaceLock(_out,kIOSurfaceLockReadOnly,nullptr)) return failure(error,@"Output lock failed");
         memcpy(b.dataPointer,IOSurfaceGetBaseAddress(_out),_ny);
         IOSurfaceUnlock(_out,kIOSurfaceLockReadOnly,nullptr);
+#endif
     }
     return [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{_output:b} error:error];
 }
 
 - (void)dealloc {
+#ifdef NATIVE_ANE_LOCAL_HTP
+    if (_local) localChainRelease(_local);
+#endif
     if (_conn) IOServiceClose(_conn);
     if (_in) CFRelease(_in);
     if (_out) CFRelease(_out);

@@ -318,10 +318,353 @@ int shape(Op d,Shape *z)
     return 0;
 }
 
-static int row(Op d,const H *x,const H *w,H *y)
+static int elem_hvx(U o,U k,const H *x,const H *w,H *y)
+{
+    U i=0;
+
+    if(o!=RELU&&o!=ADD&&o!=MUL)
+        return 0;
+
+#ifdef __HVX__
+    const V zero=Q6_V_vzero();
+    if(o==RELU) {
+        for(;i+64<=k;i+=64) {
+            V out=Q6_Vhf_vmax_VhfVhf(load128(x+i),zero);
+            cp(y+i,&out,128);
+        }
+    } else if(o==ADD) {
+        const V one=Q6_Vh_vsplat_R(0x3c00);
+        for(;i+64<=k;i+=64) {
+            HVX_VectorPair pa=Q6_Wqf32_vmpy_VhfVhf(load128(x+i),one);
+            HVX_VectorPair pb=Q6_Wqf32_vmpy_VhfVhf(load128(w+i),one);
+            V lo=Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pa),Q6_V_lo_W(pb));
+            V hi=Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(pa),Q6_V_hi_W(pb));
+            V out=Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi,lo));
+            cp(y+i,&out,128);
+        }
+    } else {
+        for(;i+64<=k;i+=64) {
+            V out=Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(load128(x+i),load128(w+i)));
+            cp(y+i,&out,128);
+        }
+    }
+#endif
+
+    for(;i<k;i++) {
+        if(o==RELU)
+            y[i]=x[i]>(H)0?x[i]:(H)0;
+        else if(o==ADD)
+            y[i]=(H)(x[i]+w[i]);
+        else
+            y[i]=(H)(x[i]*w[i]);
+    }
+    return 1;
+}
+
+#ifdef __HVX__
+#define ACT_SF(c) Q6_V_vsplat_R(((union { float f; int i; }){ .f = (c) }).i)
+#define ACT_QF(v) Q6_Vqf32_vadd_VsfVsf((v), Q6_V_vzero())
+#define ACT_C(c)  ACT_QF(ACT_SF(c))
+#define ACT_ADD(a, b) Q6_Vqf32_vadd_Vqf32Vqf32((a), (b))
+#define ACT_SUB(a, b) Q6_Vqf32_vsub_Vqf32Vqf32((a), (b))
+#define ACT_MUL(a, b) Q6_Vqf32_vmpy_Vqf32Vqf32((a), (b))
+
+static inline V fast_exp_vqf32(V x)
+{
+    /* Do not assign significant probability to masked or very negative logits. */
+    x = Q6_Vsf_vmax_VsfVsf(x, ACT_SF(-80.0f));
+    x = Q6_Vsf_vmin_VsfVsf(x, ACT_SF( 12.0f));
+    const V t = ACT_MUL(ACT_QF(x), ACT_C(1.4426950409f));
+    const V ni = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(t));
+    const V n = ACT_QF(Q6_Vsf_equals_Vw(ni));
+    const V f = ACT_SUB(t, n);
+    /* Conversion to integer can truncate. Approximate 2^f on the whole
+     * residual interval [-1, 1], including lanes next to a scalar tail. */
+    V p = ACT_C(0.0001540353f);
+    p = ACT_ADD(ACT_C(0.0013333558f), ACT_MUL(f, p));
+    p = ACT_ADD(ACT_C(0.0096181291f), ACT_MUL(f, p));
+    p = ACT_ADD(ACT_C(0.0555041087f), ACT_MUL(f, p));
+    p = ACT_ADD(ACT_C(0.2402265070f), ACT_MUL(f, p));
+    p = ACT_ADD(ACT_C(0.6931471806f), ACT_MUL(f, p));
+    p = ACT_ADD(ACT_C(1.0f), ACT_MUL(f, p));
+    const V scale = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ni, Q6_V_vsplat_R(127)), 23);
+    return ACT_MUL(p, ACT_QF(scale));
+}
+
+static inline V fast_rcp_vsf(V x)
+{
+    const V a = ACT_QF(x);
+    const V two = ACT_C(2.0f);
+    V r = ACT_QF(Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x7ef311c2), x));
+    r = ACT_MUL(r, ACT_SUB(two, ACT_MUL(a, r)));
+    r = ACT_MUL(r, ACT_SUB(two, ACT_MUL(a, r)));
+    return r;
+}
+
+static inline V act_vqf32(U o, V x)
+{
+    V z = x;
+    if (o == GELU) {
+        const V x2 = ACT_MUL(x, x);
+        const V t = ACT_ADD(ACT_C(1.0f), ACT_MUL(ACT_C(0.044715f), x2));
+        z = ACT_MUL(ACT_C(1.5957691216f), ACT_MUL(x, t));
+    }
+    const V e = fast_exp_vqf32(Q6_Vsf_equals_Vqf32(ACT_MUL(ACT_C(-0.5f), z)));
+    const V d = ACT_ADD(ACT_C(1.0f), ACT_MUL(e, e));
+    const V s = fast_rcp_vsf(Q6_Vsf_equals_Vqf32(d));
+    return ACT_MUL(x, s);
+}
+
+static int act_hvx(U o, U k, const H *x, H *y)
+{
+    if (o != SILU && o != GELU) return 0;
+    const V one = Q6_Vh_vsplat_R(0x3c00);
+    const U end = k - k % 64;
+    U i = 0;
+    for (; i < end; i += 64) {
+        const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(load128(x + i), one);
+        const V lo = act_vqf32(o, Q6_V_lo_W(w));
+        const V hi = act_vqf32(o, Q6_V_hi_W(w));
+        const V out = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+        cp(y + i, &out, 128);
+    }
+    for (; i < k; ++i) {
+        const float a = (float)x[i];
+        const float z = o == SILU ? a : 1.5957691216f * a * (1.0f + 0.044715f * a * a);
+        y[i] = (H)(a / (1.0f + expf(-z)));
+    }
+    return 1;
+}
+
+static inline float hmax_vhf(V v)
+{
+    for (int r = 64; r >= 2; r >>= 1)
+        v = Q6_Vhf_vmax_VhfVhf(v, Q6_V_vror_VR(v, r));
+    H h;
+    cp(&h, &v, 2);
+    return (float)h;
+}
+
+#ifdef __HVX__
+/* Reject FP16 NaNs and +Inf while permitting -Inf. */
+static inline int has_nan_or_posinf_hvx(const H *x, U k)
+{
+    const V exp_mask = Q6_Vh_vsplat_R(0x7c00);
+    const V neg_inf = Q6_Vh_vsplat_R(-1024); /* 0xfc00 */
+    V bad = Q6_V_vzero();
+    U i = 0;
+
+    for (; k - i >= 64; i += 64) {
+        const V v = load128(x + i);
+        const V exponent = Q6_V_vand_VV(v, exp_mask);
+
+        const HVX_VectorPred special =
+            Q6_Q_vcmp_eq_VhVh(exponent, exp_mask);
+        const HVX_VectorPred negative_inf =
+            Q6_Q_vcmp_eq_VhVh(v, neg_inf);
+        const HVX_VectorPred invalid =
+            Q6_Q_and_QQn(special, negative_inf);
+
+        bad = Q6_V_vor_VV(bad, Q6_V_vand_QR(invalid, -1));
+    }
+
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 64));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 32));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 16));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 8));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 4));
+
+    if (Q6_R_vextract_VR(bad, 0) != 0)
+        return 1;
+
+    for (; i < k; ++i) {
+        unsigned short bits;
+        cp(&bits, x + i, sizeof(bits));
+        if ((bits & 0x7c00u) == 0x7c00u && bits != 0xfc00u)
+            return 1;
+    }
+
+    return 0;
+}
+#endif
+
+static __attribute__((noinline)) int sm_hvx(U k, const H *x, H *y)
+{
+    if (k < 64) return 0;
+    /* Reject NaN / +Inf to match scalar Softmax semantics. */
+    if (has_nan_or_posinf_hvx(x, k))
+        return UNSUP;
+
+    const V one = Q6_Vh_vsplat_R(0x3c00);
+    const V zero = Q6_V_vzero();
+    const U end = k - k % 64;
+    V vmax = Q6_Vh_vsplat_R(0xfc00); /* Preserve the all-masked case. */
+    U i = 0;
+    for (; i < end; i += 64)
+        vmax = Q6_Vhf_vmax_VhfVhf(vmax, load128(x + i));
+    float mx = hmax_vhf(vmax);
+    for (; i < k; ++i) {
+        float f = (float)x[i];
+        if (f > mx) mx = f;
+    }
+    if (mx == -INF) {
+        for (i = 0; i < k; ++i) y[i] = (H)0;
+        return 1;
+    }
+
+    int bits;
+    cp(&bits, &mx, 4);
+    const V vmx = ACT_QF(Q6_V_vsplat_R(bits));
+    V sum_lo = zero, sum_hi = zero;
+    float tail_sum = 0.0f;
+    for (i = 0; i < end; i += 64) {
+        const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(load128(x + i), one);
+        const V elo = fast_exp_vqf32(Q6_Vsf_equals_Vqf32(ACT_SUB(Q6_V_lo_W(w), vmx)));
+        const V ehi = fast_exp_vqf32(Q6_Vsf_equals_Vqf32(ACT_SUB(Q6_V_hi_W(w), vmx)));
+        sum_lo = ACT_ADD(sum_lo, elo);
+        sum_hi = ACT_ADD(sum_hi, ehi);
+    }
+    for (; i < k; ++i)
+        tail_sum += expf((float)x[i] - mx);
+    const float sum = reduce_fp32(Q6_Vsf_equals_Vqf32(sum_lo), Q6_Vsf_equals_Vqf32(sum_hi)) + tail_sum;
+    const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+    cp(&bits, &inv, 4);
+    const V vinv = ACT_QF(Q6_V_vsplat_R(bits));
+
+    for (i = 0; i < end; i += 64) {
+        const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(load128(x + i), one);
+        const V elo = fast_exp_vqf32(Q6_Vsf_equals_Vqf32(ACT_SUB(Q6_V_lo_W(w), vmx)));
+        const V ehi = fast_exp_vqf32(Q6_Vsf_equals_Vqf32(ACT_SUB(Q6_V_hi_W(w), vmx)));
+        const V out = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(ACT_MUL(ehi, vinv), ACT_MUL(elo, vinv)));
+        cp(y + i, &out, 128);
+    }
+    for (; i < k; ++i)
+        y[i] = (H)(expf((float)x[i] - mx) * inv);
+    return 1;
+}
+#undef ACT_MUL
+#undef ACT_SUB
+#undef ACT_ADD
+#undef ACT_C
+#undef ACT_QF
+#undef ACT_SF
+#endif
+
+static __attribute__((noinline)) int row(Op d,const H *x,const H *w,H *y)
 {
     U k=d.k,o=d.op;
     float mu=0,s=0,mx=-INF;
+
+    if(elem_hvx(o,k,x,w,y))
+        return 0;
+
+#ifdef __HVX__
+    if(act_hvx(o,k,x,y))
+        return 0;
+    if(o==SM) {
+        int r=sm_hvx(k,x,y);
+        if(r==1) return 0;
+        if(r!=0) return r;
+    }
+#endif
+
+#ifdef __HVX__
+    if((o==LN||o==RMS)&&k>=64) {
+        const V one=Q6_Vh_vsplat_R(0x3c00);
+        const V zero=Q6_V_vzero();
+        V s2_lo=zero,s2_hi=zero;
+        float tail_x2=0.0f;
+        U i=0;
+        mu=0.0f;
+        if(o==LN) {
+            V sx_lo=zero,sx_hi=zero;
+            float tail_x=0.0f;
+            for(;i+64<=k;i+=64) {
+                V vx=load128(x+i);
+                madd(vx,one,&sx_lo,&sx_hi);
+            }
+            for(;i<k;i++) tail_x+=(float)x[i];
+            mu=(reduce_fp32(sx_lo,sx_hi)+tail_x)/(float)k;
+            int mu_bits;
+            cp(&mu_bits,&mu,sizeof(mu_bits));
+            const V qmu=Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(mu_bits),zero);
+            for(i=0;i+64<=k;i+=64) {
+                HVX_VectorPair qx=Q6_Wqf32_vmpy_VhfVhf(load128(x+i),one);
+                V dlo=Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_lo_W(qx),qmu);
+                V dhi=Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_hi_W(qx),qmu);
+                V plo=Q6_Vqf32_vmpy_Vqf32Vqf32(dlo,dlo);
+                V phi=Q6_Vqf32_vmpy_Vqf32Vqf32(dhi,dhi);
+                s2_lo=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(plo,s2_lo));
+                s2_hi=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(phi,s2_hi));
+            }
+            for(;i<k;i++) {
+                float delta=(float)x[i]-mu;
+                tail_x2+=delta*delta;
+            }
+        } else {
+            for(;i+64<=k;i+=64) {
+                V vx=load128(x+i);
+                madd(vx,vx,&s2_lo,&s2_hi);
+            }
+            for(;i<k;i++) {
+                float a=(float)x[i];
+                tail_x2+=a*a;
+            }
+        }
+        float var=(reduce_fp32(s2_lo,s2_hi)+tail_x2)/(float)k;
+        /* HVX QF32 loses low bits when subtracting a large common
+         * offset. Recenter ill-conditioned rows before computing either
+         * moment, and retain the centered representation through output. */
+        if(o==LN && mu*mu>4096.0f*(var+d.a)) {
+            const float origin=(float)x[0];
+            float mean=0.0f;
+            for(i=0;i<k;i++) mean+=(float)x[i]-origin;
+            mean/=(float)k;
+            float ss=0.0f;
+            for(i=0;i<k;i++) {
+                const float dx=((float)x[i]-origin)-mean;
+                ss+=dx*dx;
+            }
+            const float inv=1.0f/sqrtf(ss/(float)k+d.a);
+            for(i=0;i<k;i++) {
+                const float dx=((float)x[i]-origin)-mean;
+                y[i]=(H)(dx*inv*(float)w[i]+(float)w[k+i]);
+            }
+            return 0;
+        }
+        if(var<0.0f) var=0.0f;
+        s=1.0f/sqrtf(var+d.a);
+        int bits;
+        cp(&bits,&mu,4);
+        V vmu=Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(bits),zero);
+        cp(&bits,&s,4);
+        V vinv=Q6_Vqf32_vadd_VsfVsf(Q6_V_vsplat_R(bits),zero);
+        for(i=0;i+64<=k;i+=64) {
+            HVX_VectorPair px=Q6_Wqf32_vmpy_VhfVhf(load128(x+i),one);
+            HVX_VectorPair pw=Q6_Wqf32_vmpy_VhfVhf(load128(w+i),one);
+            V lo=Q6_V_lo_W(px),hi=Q6_V_hi_W(px);
+            if(o==LN) {
+                lo=Q6_Vqf32_vsub_Vqf32Vqf32(lo,vmu);
+                hi=Q6_Vqf32_vsub_Vqf32Vqf32(hi,vmu);
+            }
+            lo=Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(lo,vinv),Q6_V_lo_W(pw));
+            hi=Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(hi,vinv),Q6_V_hi_W(pw));
+            if(o==LN) {
+                HVX_VectorPair pb=Q6_Wqf32_vmpy_VhfVhf(load128(w+k+i),one);
+                lo=Q6_Vqf32_vadd_Vqf32Vqf32(lo,Q6_V_lo_W(pb));
+                hi=Q6_Vqf32_vadd_Vqf32Vqf32(hi,Q6_V_hi_W(pb));
+            }
+            V out=Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi,lo));
+            cp(y+i,&out,128);
+        }
+        for(;i<k;i++) {
+            float a=(float)x[i];
+            if(o==LN) y[i]=(H)((a-mu)*s*(float)w[i]+(float)w[k+i]);
+            else y[i]=(H)(a*s*(float)w[i]);
+        }
+        return 0;
+    }
+#endif
 
     if(o==LN||o==RMS) {
         if(o==LN) {
@@ -390,46 +733,123 @@ static int row(Op d,const H *x,const H *w,H *y)
     return 0;
 }
 
-static void spatial(Op d,Shape z,U i,
+static __attribute__((noinline)) void spatial(Op d,Shape z,U i,
                     const H *x,const H *w,H *y)
 {
     U k=d.k;
+    U j=0;
+    U h0=i/z.ow*d.t-d.p;
+    U l0=i%z.ow*d.t-d.p;
+    H *out=y+i*d.n;
 
-    for(U j=0;j<d.n;j++) {
-        float a=d.op==MAXP?-INF:0;
+#ifdef __HVX__
+    if((d.op==MAXP||d.op==AVGP) && k>=64) {
+        if(d.op==MAXP) {
+            for(U next=0;next<k;next=j+64) {
+                j=next+64<=k?next:k-64;
+                V vmax=Q6_Vh_vsplat_R(0xfc00);
+
+                for(U r=0;r<d.r;r++) {
+                    U h=h0+r;
+                    if(h>=d.ih)
+                        continue;
+
+                    for(U s=0;s<d.s;s++) {
+                        U l=l0+s;
+                        if(l>=d.iw)
+                            continue;
+
+                        const H *p=x+(h*d.iw+l)*k+j;
+                        vmax=Q6_Vhf_vmax_VhfVhf(vmax,load128(p));
+                    }
+                }
+
+                cp(out+j,&vmax,sizeof(V));
+            }
+            j=k;
+        }
+        else {
+            const V one=Q6_Vh_vsplat_R(0x3c00);
+
+            for(U next=0;next<k;next=j+64) {
+                j=next+64<=k?next:k-64;
+                V sum_lo=Q6_V_vzero();
+                V sum_hi=Q6_V_vzero();
+                U count=0;
+
+                for(U r=0;r<d.r;r++) {
+                    U h=h0+r;
+                    if(h>=d.ih)
+                        continue;
+
+                    for(U s=0;s<d.s;s++) {
+                        U l=l0+s;
+                        if(l>=d.iw)
+                            continue;
+
+                        const H *p=x+(h*d.iw+l)*k+j;
+                        HVX_VectorPair q=
+                            Q6_Wqf32_vmpy_VhfVhf(load128(p),one);
+
+                        sum_lo=Q6_Vsf_equals_Vqf32(
+                            Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(q),sum_lo));
+                        sum_hi=Q6_Vsf_equals_Vqf32(
+                            Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(q),sum_hi));
+                        count++;
+                    }
+                }
+
+                float scale=count ? 1.0f/(float)count : 0.0f;
+                int bits;
+                cp(&bits,&scale,sizeof(bits));
+                V inv=Q6_V_vsplat_R(bits);
+                V lo=Q6_Vqf32_vmpy_VsfVsf(sum_lo,inv);
+                V hi=Q6_Vqf32_vmpy_VsfVsf(sum_hi,inv);
+                V avg=Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi,lo));
+
+                cp(out+j,&avg,sizeof(V));
+            }
+            j=k;
+        }
+    }
+#endif
+
+    for(;j<d.n;j++) {
+        float a=d.op==MAXP ? -INF : 0.0f;
         U count=0;
 
-        for(U r=0;r<d.r;r++)
-        for(U s=0;s<d.s;s++) {
-            U h=i/z.ow*d.t+r-d.p;
-            U l=i%z.ow*d.t+s-d.p;
-
-            if(h>=d.ih||l>=d.iw)
+        for(U r=0;r<d.r;r++) {
+            U h=h0+r;
+            if(h>=d.ih)
                 continue;
 
-            const H *p=x+(h*d.iw+l)*k;
+            for(U s=0;s<d.s;s++) {
+                U l=l0+s;
+                if(l>=d.iw)
+                    continue;
 
-            if(d.op==CONV) {
-                const H *f=
-                    w+((j*d.r+r)*d.s+s)*k;
+                const H *p=x+(h*d.iw+l)*k;
 
-                a+=dot(p,f,k);
-            }
-            else if(d.op==AVGP) {
-                a+=p[j];
-            }
-            else if(p[j]>a) {
-                a=p[j];
-            }
+                if(d.op==CONV) {
+                    const H *f=w+((j*d.r+r)*d.s+s)*k;
+                    a+=dot(p,f,k);
+                }
+                else if(d.op==AVGP) {
+                    a+=p[j];
+                }
+                else if(p[j]>a) {
+                    a=p[j];
+                }
 
-            count++;
+                count++;
+            }
         }
 
-        y[i*d.n+j]=d.op==AVGP?a/count:a;
+        out[j]=d.op==AVGP ? (count ? a/(float)count : 0.0f) : a;
     }
 }
 
-static int attn(Op d,U i,
+static __attribute__((noinline)) int attn(Op d,U i,
                 const H *q,const H *kv,H *y,B *v)
 {
     U k=d.k,n=d.n,h=mn(16,d.m-i);
@@ -480,22 +900,108 @@ static int attn(Op d,U i,
             den[r]*=f;
             mx[r]=m;
 
-            for(U t=0;t<k;t++)
-                a[t]*=f;
+#ifdef __HVX__
+            if(k>=64&&(k&63u)==0) {
+                int fb;
+                cp(&fb,&f,sizeof(fb));
+                const V vf=Q6_V_vsplat_R(fb);
+                for(U t=0;t<k;t+=64) {
+                    V a0=load128(a+t);
+                    V a1=load128(a+t+32);
+                    a0=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a0,vf));
+                    a1=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a1,vf));
+                    cp(a+t,&a0,128);
+                    cp(a+t+32,&a1,128);
+                }
+            } else
+#endif
+            {
+                for(U t=0;t<k;t++)
+                    a[t]*=f;
+            }
+
+#ifdef __HVX__
+            float exps[64] __attribute__((aligned(128)));
+            {
+                int mbits;
+                cp(&mbits, &m, sizeof(mbits));
+                V vm = Q6_V_vsplat_R(mbits);
+                for (U j = 0; j < len; j += 32) {
+                    U n = len - j < 32 ? len - j : 32;
+                    V vs = Q6_V_vzero();
+                    cp(&vs, score + j, n * sizeof(float));
+                    V vx = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(vs, vm));
+                    V ve = Q6_Vsf_equals_Vqf32(fast_exp_vqf32(vx));
+                    cp(exps + j, &ve, sizeof(V));
+                }
+            }
+#endif
 
             for(U j=0;j<len;j++) {
+#ifdef __HVX__
+                float e=exps[j];
+#else
                 float e=expf(score[j]-m);
+#endif
                 den[r]+=e;
 
-                for(U t=0;t<k;t++)
-                    a[t]+=e*vv[j*k+t];
+#ifdef __HVX__
+                if(k>=64&&(k&63u)==0) {
+                    int eb;
+                    cp(&eb,&e,sizeof(eb));
+                    const V ve=Q6_V_vsplat_R(eb);
+                    const V one=Q6_Vh_vsplat_R(0x3c00);
+                    const H *src=vv+j*k;
+                    for(U t=0;t<k;t+=64) {
+                        const V vh=load128(src+t);
+                        const HVX_VectorPair w=Q6_Wqf32_vmpy_VhfVhf(vh,one);
+                        const HVX_VectorPair z=Q6_W_vshuff_VVR(Q6_V_hi_W(w),Q6_V_lo_W(w),-4);
+                        const V v0=Q6_Vsf_equals_Vqf32(Q6_V_lo_W(z));
+                        const V v1=Q6_Vsf_equals_Vqf32(Q6_V_hi_W(z));
+                        V a0=load128(a+t);
+                        V a1=load128(a+t+32);
+                        const V p0=Q6_Vqf32_vmpy_VsfVsf(v0,ve);
+                        const V p1=Q6_Vqf32_vmpy_VsfVsf(v1,ve);
+                        a0=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p0,a0));
+                        a1=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(p1,a1));
+                        cp(a+t,&a0,128);
+                        cp(a+t+32,&a1,128);
+                    }
+                } else
+#endif
+                {
+                    for(U t=0;t<k;t++)
+                        a[t]+=e*vv[j*k+t];
+                }
             }
         }
     }
 
-    for(U r=0;r<h;r++)
-    for(U t=0;t<k;t++)
-        y[(i+r)*k+t]=out[r*k+t]/den[r];
+    for(U r=0;r<h;r++) {
+        const float inv_den=1.0f/den[r];
+        const float *src=out+r*k;
+        H *dst=y+(i+r)*k;
+#ifdef __HVX__
+        if(k>=64&&(k&63u)==0) {
+            int ib;
+            cp(&ib,&inv_den,sizeof(ib));
+            const V vi=Q6_V_vsplat_R(ib);
+            for(U t=0;t<k;t+=64) {
+                const V a0=load128(src+t);
+                const V a1=load128(src+t+32);
+                const V p0=Q6_Vqf32_vmpy_VsfVsf(a0,vi);
+                const V p1=Q6_Vqf32_vmpy_VsfVsf(a1,vi);
+                const HVX_VectorPair w=Q6_W_vdeal_VVR(p1,p0,-4);
+                const V hv=Q6_Vhf_equals_Wqf32(w);
+                cp(dst+t,&hv,128);
+            }
+        } else
+#endif
+        {
+            for(U t=0;t<k;t++)
+                dst[t]=(H)(src[t]*inv_den);
+        }
+    }
 
     return 0;
 }
@@ -578,6 +1084,26 @@ static void transpose64(const V *src,U ss,V *dst,U ds,V *tmp)
         }
         src=out;
         ss=1;
+    }
+}
+#endif
+
+#if defined(__HVX__) && __HEXAGON_ARCH__ == 73
+/* Sparse projection uses bit-reversed channels. Dense output needs
+ * natural order: move row bit 5 first and column bit 5 to the same slot. */
+static void transpose_panel(const V *src, U stride, V *dst, V *tmp)
+{
+    for (U bit=32, stage=0; bit; bit>>=1, ++stage) {
+        V *out = bit == 1 ? dst : tmp+64*(stage&1);
+        for (U block=0; block<64; block+=2*bit) {
+            for (U i=block; i<block+bit; ++i) {
+                HVX_VectorPair pair=Q6_W_vshuff_VVR(src[(i+bit)*stride],src[i*stride],-2);
+                out[i]=Q6_V_lo_W(pair);
+                out[i+bit]=Q6_V_hi_W(pair);
+            }
+        }
+        src=out;
+        stride=1;
     }
 }
 #endif
@@ -786,6 +1312,45 @@ int run(Job j,U id,U nt,B *v)
     const H *x=(const H*)j.x;
     const H *w=(const H*)j.w;
     H *y=(H*)j.y;
+
+#if defined(__HVX__) && __HEXAGON_ARCH__ == 73
+    /* Reuse each 64-column weights panel across the whole batch.
+     * Preserve the row-dot path for narrow, unaligned or ragged jobs.
+     * Both scratch banks are private to this QuRT worker. */
+    if (d.op == MM32 && d.m >= 64 && !(d.m % 4) && !(d.n % 64) &&
+        d.n >= nt*64 && !(d.k % 64) && d.k <= BANK/sizeof(V) &&
+        !(((uintptr_t)x | (uintptr_t)w | (uintptr_t)y | (uintptr_t)v) & 127U)) {
+        V *panel = (V *)v;
+        V *tmp = (V *)(v + BANK);
+        for (U c = 64*id; c < d.n; c += 64*nt) {
+            for (U k = 0; k < d.k; k += 64)
+                transpose_panel((const V *)(w + c*d.k + k), d.k/64, panel+k, tmp);
+            for (U i = 0; i < d.m; i += 4) {
+                V lo[4], hi[4];
+                for (U r = 0; r < 4; ++r) lo[r] = hi[r] = Q6_V_vzero();
+                /* One aligned scalar fetch per adjacent pair of half inputs.
+                 * Preserve accumulation order, including the qf32 conversions. */
+                for (U k = 0; k < d.k; k += 2) {
+                    V w0=panel[k], w1=panel[k+1];
+#pragma clang loop unroll(full)
+                    for (U r = 0; r < 4; ++r) {
+                        uint32_t pair;
+                        __builtin_memcpy(&pair, x + (i+r)*d.k + k, sizeof(pair));
+                        madd(Q6_Vh_vsplat_R(pair & 0xffffU), w0, &lo[r], &hi[r]);
+                        madd(Q6_Vh_vsplat_R(pair >> 16), w1, &lo[r], &hi[r]);
+                    }
+                }
+                for (U r = 0; r < 4; ++r) {
+                    HVX_VectorPair pair = Q6_W_vshuff_VVR(hi[r],lo[r],-4);
+                    V *dst = (V *)((float *)j.y + (i+r)*d.n + c);
+                    dst[0] = Q6_V_lo_W(pair);
+                    dst[1] = Q6_V_hi_W(pair);
+                }
+            }
+        }
+        return 0;
+    }
+#endif
 
     if(d.op==MM12) {
         U row=z.dw;

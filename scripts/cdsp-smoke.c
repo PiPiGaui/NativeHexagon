@@ -11,8 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../package/BaldurCdsp/BaldurCdspAbi.h"
-#include "../package/BaldurCdsp/HexagonTarget.h"
+#include "../package/QcomCdsp/BaldurCdspAbi.h"
+#include "../package/QcomCdsp/HexagonTarget.h"
 
 int main(void)
 {

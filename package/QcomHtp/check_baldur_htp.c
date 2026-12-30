@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 /* Host reference checks for the transport profiles and HTP op layouts. */
 #include "bh.h"
-#include "../BaldurCdsp/HexagonTarget.h"
+#include "../QcomCdsp/HexagonTarget.h"
 #include <assert.h>
 #include <stdio.h>
 
