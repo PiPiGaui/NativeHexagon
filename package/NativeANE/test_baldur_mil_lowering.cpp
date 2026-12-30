@@ -1,4 +1,4 @@
-#include "BaldurMilLowering.h"
+#include "NativeDensePlan.h"
 
 #include <cassert>
 #include <cmath>
@@ -63,7 +63,7 @@ static Caps mockCaps()
     c.ioTypes =
         (1U << F16) |
         (1U << F32) |
-        (1U << I8) |
+        (1U << baldur::I8) |
         (1U << U8) |
         (1U << B1);
 
@@ -214,7 +214,7 @@ static void testLayout()
 
     assert(baldur_mil_tensor_bytes(a) == 4096);
 
-    Tensor b = tensor(I8, {1,129,4,4});
+    Tensor b = tensor(baldur::I8, {1,129,4,4});
 
     b.cpad = 256;
 
@@ -290,8 +290,155 @@ static void testSDPA()
     std::puts("PASS SDPA mask and dimensions");
 }
 
+static void testDensePlan()
+{
+    BaldurHtpGraph g;
+    g.tensors={tensor(F16,{64,128}),tensor(F16,{128,64}),tensor(F16,{64,64}),
+               tensor(F16,{64}),tensor(F16,{64,64}),tensor(F16,{64,64})};
+    g.inputs={0};
+    g.outputs={5};
+    g.tensors[1].data.resize(128*64*2);
+    g.tensors[3].data.resize(128,0x33);
+    for (uint16_t i=0;i<128*64;i++)
+        memcpy(g.tensors[1].data.data()+2*i,&i,2);
+    Step mm,add,relu;
+    mm.code=Matmul; mm.x={0,1}; mm.y={2}; mm.a={0,0};
+    add.code=Add; add.x={2,3}; add.y={4};
+    relu.code=Relu; relu.x={4}; relu.y={5};
+    g.steps={mm,add,relu};
+    baldur::B plan;
+    assert(lowerDensePlan(g,plan));
+    assert(plan.size()==128+2*64*129);
+    BhSparse h;
+    memcpy(&h,plan.data(),sizeof(h));
+    assert(h.layers==1 && h.relu==1 && h.k==128 && h.n[0]==64);
+    assert(!memcmp(plan.data()+plan.size()-128,g.tensors[3].data.data(),128));
+    auto kn=g.tensors[1].data;
+    for (U c=0;c<128;c++) for (U j=0;j<64;j++) {
+        unsigned offset=(j/32)*4096+(c/2)*64+(j%32)*2+c%2;
+        assert(!memcmp(plan.data()+128+2*offset,kn.data()+2*(c*64+j),2));
+        memcpy(g.tensors[1].data.data()+2*(j*128+c),kn.data()+2*(c*64+j),2);
+    }
+    g.tensors[1].shape={64,128};
+    g.steps[0].a={0,1};
+    baldur::B transposed;
+    assert(lowerDensePlan(g,transposed) && plan==transposed);
+    g.steps[0].a={1,1};
+    assert(!lowerDensePlan(g,plan) && plan.empty());
+    g.steps[0].a={0,1};
+    g.tensors[1].strides={129,1};
+    assert(!lowerDensePlan(g,plan));
+    g.tensors[1].strides.clear();
+    g.steps[1].x[1]=Bad;
+    assert(!lowerDensePlan(g,plan));
+    g.steps[1].x[1]=3;
+    g.tensors[3].data.pop_back();
+    assert(!lowerDensePlan(g,plan));
+    std::puts("PASS dense HMX packing, matmul + bias + ReLU and rejection");
+}
+
+static void testPaddedChain()
+{
+    BaldurHtpGraph g;
+    g.inputs={0}; g.outputs={5};
+    g.tensors={tensor(F16,{7,129}),tensor(F16,{7,129}),tensor(F16,{97,129}),
+               tensor(F16,{7,97}),tensor(F16,{7,97}),tensor(F16,{7,97})};
+    g.tensors[0].strides={160,1};
+    g.tensors[5].strides={128,1};
+    g.tensors[2].data.resize(2*97*129,0x31);
+    Step in,fc,act,out;
+    in.code=Reshape; in.x={0}; in.y={1};
+    fc.code=Linear; fc.x={1,2}; fc.y={3};
+    act.code=Gelu; act.a={1}; act.x={3}; act.y={4};
+    out.code=Reshape; out.x={4}; out.y={5};
+    g.steps={in,fc,act,out};
+    baldur::B plan;
+    assert(lowerDensePlan(g,plan));
+    DenseIO io;
+    memcpy(&io,plan.data(),sizeof(io));
+    assert(io.rows==7 && io.paddedRows()==32 && io.spec.gelu==1);
+    assert(io.spec.shape.k==192 && io.spec.shape.n[0]==128);
+    assert(io.inBytes()==2*(6*160+129) && io.outBytes()==2*(6*128+97));
+    assert(plan.size()==128+2*128*193);
+    assert(plan[128]==0x31 && plan[128+2*64*64+2]==0);
+    assert(!lowerDensePlan(g,plan,false));
+    g.steps[2].a={0};
+    assert(!lowerDensePlan(g,plan));
+    g.steps[2].a.clear(); g.steps[2].code=Silu;
+    assert(lowerDensePlan(g,plan));
+    g.tensors[0].strides={128,1};
+    assert(!lowerDensePlan(g,plan));
+    g.tensors[0].strides={160,1};
+    g.tensors[1].shape={3,301};
+    assert(!lowerDensePlan(g,plan));
+    std::puts("PASS E5RT stride, padded weights, GELU mode and shape guards");
+}
+
+static void testPreNormBlock() {
+    BaldurHtpGraph g;
+    auto value=[&](D shape,size_t bytes=0) {
+        Tensor t=tensor(F16,shape);
+        t.data.resize(bytes);
+        g.tensors.push_back(t);
+        return U(g.tensors.size()-1);
+    };
+    auto half=[&](_Float16 h) {
+        U id=value({},2);
+        memcpy(g.tensors[id].data.data(),&h,2);
+        return id;
+    };
+    auto node=[&](Code code,V args,int n=64,D a={},F f={}) {
+        Step s;
+        s.code=code; s.x=args; s.a=a; s.f=f;
+        s.y={value({32,n})};
+        g.steps.push_back(s);
+        return s.y[0];
+    };
+    auto fc=[&](U x) {
+        return node(Linear,{x,value({64,64},8192),value({64},128)});
+    };
+    U x=value({32,64});
+    g.inputs={x};
+    U z=node(LayerNorm,{x},64,{1},{.001f});
+    U q=fc(z),k=fc(z),v=fc(z);
+    U scores=node(Matmul,{q,k},32,{0,1});
+    U p=node(Softmax,{node(Mul,{scores,half(.125f)},32)},32,{1});
+    U h=node(Add,{x,fc(node(Matmul,{p,v},64,{0,0}))});
+    U r=node(ReduceMean,{node(Mul,{h,h})},1,{1,1});
+    U inv=node(Rsqrt,{node(Add,{r,half(.001f)},1)},1,{},{0});
+    U normalized=node(Mul,{h,inv});
+    U gate=node(Silu,{fc(normalized)});
+    U product=node(Mul,{gate,fc(normalized)});
+    g.outputs={fc(node(Add,{h,fc(product)}))};
+    baldur::B blob;
+    assert(lowerPreNormBlock(g,blob) && blob.size()==66688);
+    DenseIO io;
+    memcpy(&io,blob.data(),sizeof(io));
+    assert(io.spec.kind==BH_PRENORM && io.spec.shape.layers==8);
+    for(U i=0;i<22;i++) {
+        auto original=g.steps[i];
+        g.steps[i].x[0]=Bad;
+        assert(!lowerPreNormBlock(g,blob) && blob.empty());
+        g.steps[i]=original;
+    }
+    g.steps[6].a={0};
+    assert(!lowerPreNormBlock(g,blob));
+    g.steps[6].a={1};
+    g.steps[5].x[1]=half(.25f);
+    assert(!lowerPreNormBlock(g,blob));
+    g.steps[5].x[1]=half(.125f);
+    g.tensors[k].strides={65,1};
+    assert(!lowerPreNormBlock(g,blob));
+    g.tensors[k].strides.clear();
+    g.steps[13].f={.001f};
+    assert(!lowerPreNormBlock(g,blob));
+}
+
 int main()
 {
+    testDensePlan();
+    testPreNormBlock();
+    testPaddedChain();
     testFusion();
     testTranspose();
     testReject();

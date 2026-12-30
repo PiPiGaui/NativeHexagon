@@ -32,11 +32,12 @@
 #include <vector>
 
 #include "BaldurMilLowering.h"
+#include "NativeDensePlan.h"
 #include "BaldurMilParser.h"
 #include "BaldurVirtAne.h"
 #include "BaldurANESession.h"
-#include "../BaldurCdsp/HexagonTarget.h"
-#include "../BaldurHTP/bh.h"
+#include "../QcomCdsp/HexagonTarget.h"
+#include "../QcomHtp/bh.h"
 
 namespace {
 
@@ -93,7 +94,9 @@ struct HtpBackend {
         void  *ptr = nullptr;
         size_t cap = 0;
     };
-    DmaBuf      dmaX, dmaW, dmaY;
+    DmaBuf      dmaX, dmaW, dmaY, dmaChain;
+    const void *packedOwner=nullptr;
+    uint64_t uploads=0;
     int (*importInput)(const void *, size_t) = nullptr;
     struct Resident {
         const baldur::Tensor *tensor = nullptr;
@@ -125,7 +128,7 @@ struct HtpBackend {
         return p;
     }
 
-    /* One in-flight sparse graph at a time. Keep the FastRPC call alive
+    /* One in-flight linear graph at a time. Keep the FastRPC call alive
      * for a short burst. The worker never touches MIL or IOSurface state. */
     std::thread stream;
     std::atomic<bool> streamDone{true};
@@ -143,34 +146,53 @@ struct HtpBackend {
         streamPlan = nullptr;
     }
 
-    const void *runSparse(const std::vector<uint8_t> &plan, const void *src, size_t nx, size_t ny) {
+    std::vector<uint8_t> compact;
+    const void *runLinear(bool dense, const std::vector<uint8_t> &plan, const void *src, size_t nx, size_t ny) {
         if (plan.empty() || !live || !src) return nullptr;
+        baldur::DenseIO io={};
+        if (dense) {
+            if(plan.size()<BH_LINE) return nullptr;
+            memcpy(&io,plan.data(),sizeof(io));
+            if(nx!=io.inBytes() || ny!=io.outBytes()) return nullptr;
+            nx=2*io.paddedRows()*baldur::tileCols(io.inCols);
+            ny=2*io.paddedRows()*baldur::tileCols(io.outCols);
+        }
         for (int trial = 0; trial < 2; ++trial) {
             if (streamDone.load(std::memory_order_acquire) || streamPlan != plan.data())
                 finishBurst();
             const bool start = !stream.joinable();
             if (start) {
+                if (dmaChain.cap<plan.size()) packedOwner=nullptr;
                 if (!ensureDma(dmaX, nx+BH_LINE) || !ensureDma(dmaY, ny+BH_LINE) ||
-                    !ensureDma(dmaW, plan.size())) return nullptr;
-                memcpy(dmaW.ptr, plan.data(), plan.size());
+                    !ensureDma(dmaChain, plan.size())) return nullptr;
+                if (packedOwner!=plan.data()) {
+                    memcpy(dmaChain.ptr, plan.data(), plan.size());
+                    packedOwner=plan.data();
+                    ++uploads;
+                }
                 streamPlan = plan.data();
                 posted = 0;
                 __atomic_store_n(static_cast<uint32_t *>(dmaY.ptr), 0U, __ATOMIC_RELEASE);
             }
             auto *x = static_cast<uint8_t *>(dmaX.ptr);
             auto *y = static_cast<uint8_t *>(dmaY.ptr);
-            memcpy(x+BH_LINE, src, nx);
+            if (dense && (io.rows!=io.paddedRows() || io.inCols%64 || io.inStride!=io.inCols)) {
+                memset(x+BH_LINE,0,nx);
+                for (U r=0;r<io.rows;r++)
+                    memcpy(x+BH_LINE+2*r*baldur::tileCols(io.inCols),
+                           static_cast<const uint8_t *>(src)+2*r*io.inStride,2*io.inCols);
+            } else memcpy(x+BH_LINE, src, nx);
             const uint32_t seq = ++posted;
             __atomic_store_n(reinterpret_cast<uint32_t *>(x), seq, __ATOMIC_RELEASE);
             if (start) {
                 streamDone.store(false, std::memory_order_release);
                 ++bursts;
-                stream = std::thread([this,nx,ny,nw=plan.size()] {
+                stream = std::thread([this,nx,ny,nw=plan.size(),dense] {
                     RemoteArg a[3] = {};
                     a[0].buf = {dmaX.ptr, nx+BH_LINE};
-                    a[1].buf = {dmaW.ptr, nw};
+                    a[1].buf = {dmaChain.ptr, nw};
                     a[2].buf = {dmaY.ptr, ny+BH_LINE};
-                    streamResult = invoke64(skelHandle, 0x07020100U, a);
+                    streamResult = invoke64(skelHandle, dense?0x0b020100U:0x07020100U, a);
                     streamDone.store(true, std::memory_order_release);
                 });
             }
@@ -179,6 +201,13 @@ struct HtpBackend {
                     sparseTicks+=reinterpret_cast<uint32_t *>(y)[1];
                     ++replies;
                     lastUseSec = nowSec();
+                    if (dense && (io.outCols%64 || io.outStride!=io.outCols)) {
+                        compact.assign(io.outBytes(),0);
+                        for (U r=0;r<io.rows;r++)
+                            memcpy(compact.data()+2*r*io.outStride,
+                                   y+BH_LINE+2*r*baldur::tileCols(io.outCols),2*io.outCols);
+                        return compact.data();
+                    }
                     return y+BH_LINE;
                 }
                 if (streamDone.load(std::memory_order_acquire)) break;
@@ -194,6 +223,7 @@ struct HtpBackend {
      * before any model replacement, eviction or idle session release. */
     void clearResident() {
         finishBurst();
+        packedOwner=nullptr;
         for (auto &slot : resident) {
             if (slot.ptr) rpcFree(slot.ptr);
             if (slot.compact) free(slot.ptr);
@@ -243,6 +273,7 @@ struct HtpBackend {
         clearResident();
         if (rpcFree) {
             if (dmaX.ptr) { rpcFree(dmaX.ptr); dmaX = {}; }
+            if (dmaChain.ptr) { rpcFree(dmaChain.ptr); dmaChain = {}; }
             if (dmaW.ptr) { rpcFree(dmaW.ptr); dmaW = {}; }
             if (dmaY.ptr) { rpcFree(dmaY.ptr); dmaY = {}; }
         }
@@ -273,7 +304,7 @@ struct HtpBackend {
         rpcFree   = reinterpret_cast<FnRpcFree>(dlsym(dl, "rpcmem_free"));
         importInput = reinterpret_cast<decltype(importInput)>(dlsym(dl, "baldur_rpcmem_import_input"));
         rpcDeinit = reinterpret_cast<FnRpcDeinit>(dlsym(dl, "rpcmem_deinit"));
-        if (!sessCtrl || !handleCtrl || !open64 || !close64 || !invoke64) {
+        if (!sessCtrl || !handleCtrl || !open64 || !close64 || !invoke64 || !rpcAlloc || !rpcFree) {
             fprintf(stderr, "baldur-aned: missing libcdsprpc symbols\n");
             dlclose(dl);
             dl = nullptr;
@@ -340,10 +371,10 @@ struct HtpBackend {
         if (!live && !skelHandle) return;
         freeDma();
         if (replies) {
-            fprintf(stderr,"baldur-aned: sparse HTP replies=%llu FastRPC=%llu direct=%llu dsp_us=%.2f rpc_us=%.2f dispatch_us=%.2f\n",
-                (unsigned long long)replies,(unsigned long long)bursts,(unsigned long long)directReplies,
+            fprintf(stderr,"baldur-aned: linear HTP uploads=%llu replies=%llu FastRPC=%llu direct=%llu dsp_us=%.2f rpc_us=%.2f dispatch_us=%.2f\n",
+                (unsigned long long)uploads,(unsigned long long)replies,(unsigned long long)bursts,(unsigned long long)directReplies,
                 sparseTicks/(19.2*replies),sparseNs/(1000.*replies),relayNs/(1000.*replies));
-            sparseTicks=sparseNs=directReplies=relayNs=0;
+            uploads=sparseTicks=sparseNs=directReplies=relayNs=0;
             replies=bursts=0;
         }
         if (live && close64 && skelHandle) {
@@ -452,8 +483,9 @@ struct HtpBackend {
 /* ---- Compiled MIL Model Store ---- */
 
 struct Procedure {
-    mutable bool triedSparse=false;
-    mutable std::vector<uint8_t> sparse,input;
+    mutable bool dense=false;
+    mutable uint32_t plannedFeatures=0;
+    mutable std::vector<uint8_t> chain,input;
     baldur::Mil mil;
     baldur::BaldurHtpGraph graph;
     std::vector<uint32_t> inputs, outputs; // indices into model-wide symbol tables
@@ -636,10 +668,13 @@ baldur::Caps makeBaldurHtpCaps() {
     c.types[Exp]        = f16_f32;
     c.types[Relu]       = f16_f32;
     c.types[Relu6]      = f16_f32;
+    c.types[LeakyRelu]  = f16_f32;
     c.types[Clip]       = f16_f32;
     c.types[Sigmoid]    = f16_f32;
+    c.types[Tanh]       = f16_f32;
     c.types[Silu]       = f16_f32;
     c.types[Gelu]       = f16_f32;
+    c.types[Rsqrt]      = f16_f32;
     c.types[Softmax]    = f16_f32;
     c.types[Reshape]    = all_num;
     c.types[Transpose]  = all_num;
@@ -1027,15 +1062,50 @@ bool executeProcedure(const Procedure &model,
     }
 
     auto &backend=gState.htp;
-    if (backend.ensureLive() && (backend.features & BH_FEATURE_SPARSE)) {
-        if (!model.triedSparse) {
-            model.triedSparse=true;
-            packSparsePlan(g,model.sparse);
+    if (backend.ensureLive() && (backend.features & (BH_FEATURE_SPARSE|BH_FEATURE_DENSE))) {
+        if (model.plannedFeatures!=backend.features) {
+            backend.finishBurst();
+            backend.packedOwner=nullptr;
+            model.chain.clear();
+            model.plannedFeatures=backend.features;
+            bool sparse=(backend.features & BH_FEATURE_SPARSE) && packSparsePlan(g,model.chain);
+            model.dense=!sparse && (backend.features & BH_FEATURE_DENSE)
+                && baldur::lowerDensePlan(g,model.chain,backend.features & BH_FEATURE_WIDE,
+                                         backend.features & BH_FEATURE_STREAM);
+            // Opt in until accumulated FP16 error meets the full-model gate.
+            const char *enableBlock=getenv("NATIVE_ANE_EXPERIMENTAL_BLOCK");
+            if (!sparse && !model.dense && (backend.features & BH_FEATURE_BLOCK) &&
+                enableBlock && !strcmp(enableBlock,"1"))
+                model.dense=baldur::lowerPreNormBlock(g,model.chain);
+            if (getenv("NATIVE_ANE_TRACE_CHAIN")) {
+                fprintf(stderr,"chain-plan dense=%d bytes=%zu session=%d steps=%zu inputs=%zu outputs=%zu\n",
+                        model.dense,model.chain.size(),gActiveReq.session!=nullptr,g.steps.size(),g.inputs.size(),g.outputs.size());
+                for (const auto &step:g.steps) {
+                    fprintf(stderr,"chain-plan op=%u ",(unsigned)step.code);
+                    auto tensor=[&](unsigned id) {
+                        const auto &t=g.tensors.at(id);
+                        fprintf(stderr," #%u t%u b%zu [",id,t.type,t.data.size());
+                        for(int d:t.shape) fprintf(stderr,"%d,",d);
+                        fprintf(stderr,"] strides=");
+                        for(int d:t.strides) fprintf(stderr,"%d,",d);
+                    };
+                    for(auto id:step.x) tensor(id);
+                    fprintf(stderr," ->");
+                    for(auto id:step.y) tensor(id);
+                    fprintf(stderr,"\n");
+                }
+            }
         }
-        if (!model.sparse.empty()) {
+        if (!model.chain.empty()) {
             BhSparse hdr;
-            memcpy(&hdr,model.sparse.data(),sizeof(hdr));
-            const size_t nx=BH_LINE*hdr.k, ny=BH_LINE*hdr.n[hdr.layers-1];
+            memcpy(&hdr,model.chain.data(),sizeof(hdr));
+            size_t nx=BH_LINE*hdr.k, ny=BH_LINE*hdr.n[hdr.layers-1];
+            if (model.dense) {
+                baldur::DenseIO io;
+                memcpy(&io,model.chain.data(),sizeof(io));
+                nx=io.inBytes();
+                ny=io.outBytes();
+            }
             if (auto *s=gActiveReq.session; s && (s->inputBytes!=nx || s->outputBytes!=ny))
                 return false;
             model.input.resize(nx);
@@ -1055,7 +1125,7 @@ bool executeProcedure(const Procedure &model,
             if (gActiveReq.session && !direct) return false;
             if (direct || transfer(inSurfaces[0],BAN_SURF_READ,model.input.data(),nx)) {
                 uint64_t begin=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                const void *result=backend.runSparse(model.sparse,direct?packet->input:model.input.data(),nx,ny);
+                const void *result=backend.runLinear(model.dense,model.chain,direct?packet->input:model.input.data(),nx,ny);
                 backend.sparseNs+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
                 if (result && direct) {
                     ++backend.directReplies;
@@ -1066,7 +1136,7 @@ bool executeProcedure(const Procedure &model,
                 }
                 if (result && (direct || transfer(outSurfaces[0],BAN_SURF_WRITE,const_cast<void *>(result),ny))) {
                     if (outRanOnHtp) *outRanOnHtp=true;
-                    if (gVerbose) fprintf(stderr,"baldur-aned: sparse replies=%llu bursts=%llu\n",
+                    if (gVerbose) fprintf(stderr,"baldur-aned: linear replies=%llu bursts=%llu\n",
                         (unsigned long long)backend.replies,(unsigned long long)backend.bursts);
                     return true;
                 }
@@ -1664,7 +1734,9 @@ bool executeProcedure(const Procedure &model,
         } else if ((st.code == baldur::Relu || st.code == baldur::Silu || st.code == baldur::Gelu) && !st.x.empty()) {
             const auto &xv = ensureFloatConst(st.x[0]);
             bool stepOnHtp = false;
-            if (gState.htp.live && yn >= 64 && xv.size() >= yn) {
+            // The HVX GELU implementation uses the tanh approximation only.
+            const bool supported=st.code!=baldur::Gelu || st.a==baldur::D{1};
+            if (supported && gState.htp.live && yn >= 64 && xv.size() >= yn) {
                 size_t k = (yn <= 8192) ? yn : 256U;
                 if (yn % k != 0) k = 64U;
                 const size_t m = (yn + k - 1U) / k;
@@ -1694,13 +1766,48 @@ bool executeProcedure(const Procedure &model,
                 } else if (st.code == baldur::Silu) {
                     for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = xv[i] / (1.0f + expf(-xv[i]));
                 } else {
-                    for (size_t i = 0; i < yn && i < xv.size(); ++i)
-                        vals[yid][i] = 0.5f * xv[i] * (1.0f + erff(xv[i] * 0.70710678f));
+                    for (size_t i = 0; i < yn && i < xv.size(); ++i) {
+                        float v=xv[i];
+                        if (!st.a.empty() && st.a[0]==1)
+                            vals[yid][i]=0.5f*v*(1.0f+tanhf(0.7978845608f*v*(1.0f+0.044715f*v*v)));
+                        else if (!st.a.empty() && st.a[0]==2) vals[yid][i]=v/(1.0f+expf(-1.702f*v));
+                        else vals[yid][i]=0.5f*v*(1.0f+erff(v*0.70710678f));
+                    }
                 }
             }
         } else if (st.code == baldur::Sigmoid && !st.x.empty()) {
             const auto &xv = ensureFloatConst(st.x[0]);
             for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = 1.0f / (1.0f + expf(-xv[i]));
+        } else if (st.code == baldur::Tanh && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = tanhf(xv[i]);
+        } else if (st.code == baldur::Relu6 && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            for (size_t i = 0; i < yn && i < xv.size(); ++i) {
+                const float v = xv[i];
+                vals[yid][i] = v < 0.0f ? 0.0f : (v > 6.0f ? 6.0f : v);
+            }
+        } else if (st.code == baldur::LeakyRelu && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const float alpha = st.f.empty() ? 0.01f : st.f[0];
+            for (size_t i = 0; i < yn && i < xv.size(); ++i) {
+                const float v = xv[i];
+                vals[yid][i] = v >= 0.0f ? v : (alpha * v);
+            }
+        } else if (st.code == baldur::Clip && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const float lo = st.f.size() > 0 ? st.f[0] : -INFINITY;
+            const float hi = st.f.size() > 1 ? st.f[1] : INFINITY;
+            for (size_t i = 0; i < yn && i < xv.size(); ++i) {
+                const float v = xv[i];
+                vals[yid][i] = v < lo ? lo : (v > hi ? hi : v);
+            }
+        } else if (st.code == baldur::Rsqrt && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            for (size_t i = 0; i < yn && i < xv.size(); ++i) {
+                const float v = xv[i];
+                vals[yid][i] = 1.0f / sqrtf(v > 1e-12f ? v : 1e-12f);
+            }
         } else if (st.code == baldur::Exp && !st.x.empty()) {
             const auto &xv = ensureFloatConst(st.x[0]);
             for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = expf(xv[i]);
@@ -2032,7 +2139,7 @@ NSDictionary *makeOkDict(uint64_t ph, uint64_t ih, uint64_t state, uint64_t attr
         @"programHandle": @(ph),
         @"intermediateBufferHandle": @(ih),
         @"queueDepth": @(16),
-        @"hwExecutionTime": @(100ULL),
+        @"hwExecutionTime": @(0ULL), // No hardware timestamp in this reply.
         @"performanceStatsLength": @(0ULL),
         @"string_id": @(ph),
     }];
@@ -2117,6 +2224,9 @@ bool executeCompiledModel(const CompiledModel &model, uint32_t index,
                           const std::vector<uint32_t> &outputs, bool *ran) {
     if (index >= model.procedures.size()) return false;
     const auto &p = model.procedures[index];
+    if (inputs.size()==1 && outputs.size()==1 && inputs[0] && outputs[0] &&
+        p.inputs.size()==1 && p.outputs.size()==1)
+        return executeProcedure(p,inputs,outputs,ran);
     auto select = [](const auto &all, const auto &indices) {
         std::vector<uint32_t> selected;
         const bool local = all.size() == indices.size() &&
@@ -2733,6 +2843,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
                         }
                     }
                     uint32_t okNodes = 0U, badNodes = 0U;
+                    std::unordered_map<std::string, uint32_t> badHist;
                     for (size_t i = 0; i < mil.nodes.size(); ++i) {
                         if (hasExplicitMilIds && mil.nodes[i].milId < 0) continue;
                         const int64_t keyId = hasExplicitMilIds ? mil.nodes[i].milId : static_cast<int64_t>(i);
@@ -2752,18 +2863,21 @@ kern_return_t dispatchSlot(uint64_t clientID,
                         }
                         if (it != badByNode.end()) {
                             badNodes++;
+                            badHist[mil.nodes[i].op + ":" + it->second]++;
                             valDict[idxKey] = @{
                                 @"support": @NO,
                                 @"errorMsg": [NSString stringWithUTF8String:it->second.c_str()] ?: @"unsupported",
                             };
                         } else if (!mil.nodes[i].unsupported.empty()) {
                             badNodes++;
+                            badHist[mil.nodes[i].op + ":" + mil.nodes[i].unsupported]++;
                             valDict[idxKey] = @{
                                 @"support": @NO,
                                 @"errorMsg": [NSString stringWithUTF8String:mil.nodes[i].unsupported.c_str()] ?: @"unsupported",
                             };
                         } else if (isIntControlOp) {
                             badNodes++;
+                            badHist[mil.nodes[i].op + ":int/bool"]++;
                             valDict[idxKey] = @{
                                 @"support": @NO,
                                 @"errorMsg": @"integer/bool index op on CPU",
@@ -2783,8 +2897,20 @@ kern_return_t dispatchSlot(uint64_t clientID,
                         };
                     }
                     valDict[@"supportOptimizedIOBuffer"] = @YES;
-                    fprintf(stderr, "baldur-aned: VALIDATE(0x11) DONE! nodes=%zu ok=%u bad=%u lowered=%d\n",
-                            mil.nodes.size(), okNodes, badNodes, lowered ? 1 : 0);
+                    fprintf(stderr, "baldur-aned: VALIDATE(0x11) DONE! nodes=%zu ok=%u bad=%u lowered=%d%s%s\n",
+                            mil.nodes.size(), okNodes, badNodes, lowered ? 1 : 0,
+                            graphErr.empty() ? "" : " graphErr=",
+                            graphErr.empty() ? "" : graphErr.c_str());
+                    if (!badHist.empty()) {
+                        std::vector<std::pair<std::string, uint32_t>> items(badHist.begin(), badHist.end());
+                        std::sort(items.begin(), items.end(),
+                                  [](const auto &a, const auto &b) { return a.second > b.second; });
+                        const size_t lim = items.size() < 12 ? items.size() : 12;
+                        for (size_t k = 0; k < lim; ++k) {
+                            fprintf(stderr, "baldur-aned:   bad[%zu] %u x %s\n",
+                                    k, items[k].second, items[k].first.c_str());
+                        }
+                    }
                     fflush(stderr);
                 }
             }
@@ -2838,6 +2964,12 @@ kern_return_t dispatchSlot(uint64_t clientID,
 
             auto extractMappedIds = [&](size_t idOff, size_t idxOff, uint32_t cnt,
                                         std::vector<uint32_t> &dst, const char *label) {
+                if (cnt==1 && idOff+4<=inLen && idxOff+4<=inLen) {
+                    uint32_t sid,idx;
+                    memcpy(&sid,slot.input+idOff,4);
+                    memcpy(&idx,slot.input+idxOff,4);
+                    if (!idx) { dst.push_back(sid); return; }
+                }
                 std::vector<uint32_t> rawIds, rawIdxs;
                 for (uint32_t i = 0U; i < cnt && idOff + i * 4U + 4U <= inLen; ++i) {
                     uint32_t sid = 0U, symIdx = i;
@@ -2878,7 +3010,11 @@ kern_return_t dispatchSlot(uint64_t clientID,
                 }
             };
 
-            std::vector<uint32_t> inIds, outIds;
+            // Requests are serviced serially on this thread. Retain capacity,
+            // but never retain IDs or skip nontrivial symbol remapping.
+            static thread_local std::vector<uint32_t> inIds, outIds;
+            inIds.clear();
+            outIds.clear();
             extractMappedIds(0x060U, 0x160U, inCnt, inIds, "in");
             extractMappedIds(0x260U, 0x360U, outCnt, outIds, "out");
             if (gVerbose) {
@@ -2932,7 +3068,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
                 uint64_t hwExecutionTime;
                 uint64_t perfStatsLength;
                 uint64_t perfStatsMask;
-            } rep = { ok ? 1ULL : 0ULL, ok ? 0ULL : 3ULL, 0ULL, 100ULL, 0ULL, 0ULL };
+            } rep = { ok ? 1ULL : 0ULL, ok ? 0ULL : 3ULL, 0ULL, 0ULL, 0ULL, 0ULL }; // No DSP timing sample.
             static_assert(sizeof(rep) == 48U, "sel 0x13 reply ABI");
             if (session && ok) {
                 rep.perfStatsLength=BAN_SESSION_TAG;
@@ -3101,7 +3237,7 @@ int main(int argc, char **argv) {
         uint32_t cnt = 4U;
         bool posted=false;
         if (hot && box) {
-            // After a real sparse reply, allow one slow-core CoreML
+            // After a real linear reply, allow one slow-core CoreML
             // round trip. At idle CPU clocks the framework can spend
             // more than 300 us preparing the next set of surfaces.
             const uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+750000;

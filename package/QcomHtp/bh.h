@@ -41,7 +41,7 @@ enum {
 };
 
 enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U,
-       BH_FEATURE_MM12 = 8U };
+       BH_FEATURE_MM12 = 8U, BH_FEATURE_MM32_PANEL = 16U, BH_FEATURE_DENSE = 64U, BH_FEATURE_WIDE = 128U, BH_FEATURE_STREAM = 256U, BH_FEATURE_BLOCK = 512U };
 
 /* Lossless subset of binary16. Scale by eight in the exponent, including
  * subnormals. Require one free exponent bit and three zero fraction bits.
@@ -81,6 +81,12 @@ enum { BH_LAYERS=8, BH_COLS=512, BH_DEGREE=8, BH_BATCH=64, BH_LINE=128 };
 typedef struct {
     U layers, k, n[BH_LAYERS], relu;
 } BhSparse;
+// Method 11 uses the first reserved word after the shape for padded rows.
+// Zero preserves the original 64-row ABI. Budget includes all resident weights.
+enum { BH_DENSE_COLS=4096, BH_DENSE_WORDS=3*1024*1024, BH_STREAM_WORDS=48*1024*1024 };
+// Old hosts store the logical row count (1..64) immediately after gelu.
+enum { BH_PRENORM = 0x314b4c42 };
+typedef struct { BhSparse shape; U rows, silu, gelu, kind; float ln_eps,rms_eps; } BhDense;
 
 typedef struct {
     float bias;

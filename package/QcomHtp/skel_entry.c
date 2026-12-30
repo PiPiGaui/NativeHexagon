@@ -164,7 +164,7 @@ typedef struct __attribute__((aligned(128))) {
 } Worker;
 
 static Worker pool[BH_WORKERS - 1];
-static B stacks[BH_WORKERS - 1][16384] __attribute__((aligned(128)));
+static B stacks[BH_WORKERS - 1][32768] __attribute__((aligned(128)));
 static U busy;
 
 static void worker_main(void *ptr)
@@ -258,7 +258,13 @@ static int run_partitioned(const Job *job)
     return rc;
 }
 
-static int exec_plan(const Op *plan, U cnt,
+#if defined(__hexagon__) && defined(BH_HMX_PROBE)
+#include "hmx-v73.inc"
+#endif
+
+
+
+static int exec_plan(int packed,const Op *plan, U cnt,
                      const B *x, U nx,
                      const B *w, U nw,
                      B *y, U ny)
@@ -266,7 +272,12 @@ static int exec_plan(const Op *plan, U cnt,
     if (!plan || !cnt || cnt > 64U || !x || !y || !nx || !ny || nx > LIMIT || ny > LIMIT) {
         return BAD;
     }
+#if BH_WORKERS > 1
+    // The busy guard serializes plans. Keep this table off the RPC stack.
+    static Job jobs[64];
+#else
     Job jobs[64];
+#endif
     U top = 0U;
     for (U i = 0U; i < cnt; ++i) {
         Op d = plan[i];
@@ -286,6 +297,16 @@ static int exec_plan(const Op *plan, U cnt,
         top = d.y + z.yb;
     }
 
+#if defined(__hexagon__) && defined(BH_HMX_PROBE) && BH_WORKERS > 1
+    const Op *op=&jobs[0].d;
+    if(cnt==1 && op->op==MM && op->m>=32 && op->n>=64 && op->k>=64 &&
+       op->m<=2048 && op->n<=2048 && op->k<=1024 &&
+       !(op->m%32 || op->n%64 || op->k%64)) {
+        int result=hmx_job(jobs,packed);
+        if(result!=-1) return result;
+    }
+#endif
+    if (packed) return BAD;
 #ifdef __hexagon__
     if (qurt_hvx_lock(1) != 0) return 1;
 #endif
@@ -310,26 +331,50 @@ static inline U timer_ticks(void)
     return ticks;
 }
 
-/* Method 7 processes a short burst with a single FastRPC mapping. Each
+/* Methods 7 and 11 process a short burst with a single FastRPC mapping. Each
  * direction owns its payload and its own sequence cache line. A new
  * request may only be posted after the previous reply has been read. */
-static int sparse_stream(BhRpcArg *p)
+#if defined(BH_HMX_PROBE) && BH_WORKERS > 1
+#define DENSE_V73 1
+#include "dense-v73.inc"
+#endif
+static int linear_stream(BhRpcArg *p,int dense)
 {
     B *x=p[0].buf.pv, *w=p[1].buf.pv, *y=p[2].buf.pv;
     U nx=p[0].buf.nLen, nw=p[1].buf.nLen, ny=p[2].buf.nLen;
     enum { workspace=(2*BH_COLS+128)*BH_LINE };
     if(!x || !w || !y || nx<=BH_LINE || ny<=BH_LINE ||
-       (((uintptr_t)x|(uintptr_t)y)&127U) || nw>SLICE-workspace) return BAD;
+       (((uintptr_t)x|(uintptr_t)y)&127U) || (!dense && nw>SLICE-workspace)) return BAD;
     BhSparse *s=(BhSparse *)(g_scratch[0]+workspace);
-    __builtin_memcpy(s,w,nw);
-    if(bh_sparse_check(s,nw,nx-BH_LINE,ny-BH_LINE)) return BAD;
+#ifdef DENSE_V73
+    DenseLease lease={0};
+    if(dense) {
+        if(nw<BH_LINE || ((uintptr_t)w&127)) return BAD;
+        __builtin_memcpy(s,w,sizeof(BhDense));
+        if(dense_begin(&lease,s,nw,nx,ny)) return dense_end(&lease,BAD);
+    } else
+#else
+    if(dense) return BAD;
+#endif
+    {
+        __builtin_memcpy(s,w,nw);
+        if(bh_sparse_check(s,nw,nx-BH_LINE,ny-BH_LINE)) return BAD;
+    }
 #ifdef __HVX__
     BhProject *plan=(BhProject *)g_scratch[0];
     _Static_assert(sizeof(BhProject)*BH_LAYERS+BH_DEGREE*BH_LINE<=workspace,"projection scratch");
-    int project=bh_project_plan(s,plan);
+    int project=!dense && bh_project_plan(s,plan);
 #endif
-    U in=s->k*BH_LINE, out=s->n[s->layers-1]*BH_LINE;
-    if(qurt_hvx_lock(1)) return BAD;
+    U in=dense?nx-BH_LINE:s->k*BH_LINE, out=dense?ny-BH_LINE:s->n[s->layers-1]*BH_LINE;
+    if(qurt_hvx_lock(1)) {
+#ifdef DENSE_V73
+        if(dense) return dense_end(&lease,BAD);
+#endif
+        return BAD;
+    }
+#ifdef DENSE_V73
+    if(dense) dense_upload(&lease,s,(const H *)(w+BH_LINE));
+#endif
     U prev=0, start=timer_ticks(), active=start;
     int rc=0;
     for (;;) {
@@ -344,6 +389,11 @@ static int sparse_stream(BhRpcArg *p)
         for(U i=0;i<in;i+=64) Q6_dcinva_A(x+BH_LINE+i);
         __asm__ volatile("barrier" ::: "memory");
 #ifdef __HVX__
+#ifdef DENSE_V73
+        if(dense)
+            rc=dense_run(s,(const H *)(w+BH_LINE),(const H *)(x+BH_LINE),(H *)(y+BH_LINE),&lease);
+        else
+#endif
         if(project)
             bh_project_run(plan,s->layers,(const H *)(x+BH_LINE),(H *)(y+BH_LINE),
                            (B *)(plan+BH_LAYERS));
@@ -361,9 +411,13 @@ static int sparse_stream(BhRpcArg *p)
         active=timer_ticks();
     }
     int urc=qurt_hvx_unlock();
+#ifdef DENSE_V73
+    if(dense) return dense_end(&lease,rc ? rc : urc);
+#endif
     return rc ? rc : urc;
 }
 #endif
+
 
 __attribute__((visibility("default")))
 int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
@@ -385,6 +439,9 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
 #if BH_WORKERS > 1
         if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
         int rc = stop_workers();
+#if defined(__hexagon__) && defined(BH_HMX_PROBE)
+        if(hmx_shutdown()) rc=BAD;
+#endif
 #if defined(__hexagon__) && defined(BH_HAP_POWER)
         HAP_power_destroy(&power_client);
 #endif
@@ -406,6 +463,14 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
     }
 #endif
 
+#if defined(__hexagon__) && defined(BH_HMX_PROBE)
+    if (sc == 0x08000100U || sc == 0x09030100U) {
+        if (__atomic_exchange_n(&busy,1,__ATOMIC_ACQUIRE)) return BAD;
+        int rc = hmx_execute(p,sc==0x09030100U,NULL,NULL,0);
+        __atomic_store_n(&busy,0,__ATOMIC_RELEASE);
+        return rc;
+    }
+#endif
     /* Method 2: get_caps (0 in, 1 out) */
     if (sc == 0x02000100U) {
         if (!p[0].buf.pv || p[0].buf.nLen != sizeof(BhCaps)) return BAD;
@@ -420,16 +485,21 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
         *(U *)p[0].buf.pv = BH_FEATURE_LUT4 | BH_FEATURE_FUSED_MM | BH_FEATURE_MM12;
 #ifdef __hexagon__
         *(U *)p[0].buf.pv |= BH_FEATURE_SPARSE;
+#if defined(__HVX__) && __HEXAGON_ARCH__ == 73
+#if defined(BH_HMX_PROBE) && BH_WORKERS > 1
+        *(U *)p[0].buf.pv |= 32U | BH_FEATURE_DENSE | BH_FEATURE_WIDE | BH_FEATURE_STREAM | BH_FEATURE_BLOCK; // packed MM and dense bursts
+#endif
+#endif
 #endif
         return 0;
     }
 
 #ifdef __hexagon__
-    if(sc==0x07020100U) {
+    if(sc==0x07020100U || sc==0x0b020100U) {
 #if BH_WORKERS > 1
         if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
 #endif
-        int rc=sparse_stream(p);
+        int rc=linear_stream(p,sc==0x0b020100U);
 #if BH_WORKERS > 1
         __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
 #endif
@@ -438,13 +508,17 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
 #endif
 
     /* Method 3: exec_ops (3 in: Op[], X, W; 1 out: Y) */
-    if (sc == 0x03030100U) {
+    int packed=0;
+#if defined(__hexagon__) && defined(BH_HMX_PROBE) && BH_WORKERS > 1
+    packed=sc==0x0a030100U;
+#endif
+    if (sc == 0x03030100U || packed) {
         if (!p[0].buf.pv || !p[0].buf.nLen || (p[0].buf.nLen % sizeof(Op)) != 0U) return BAD;
         U cnt = (U)(p[0].buf.nLen / sizeof(Op));
 #if BH_WORKERS > 1
         if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
 #endif
-        int rc = exec_plan((const Op *)p[0].buf.pv, cnt,
+        int rc = exec_plan(packed,(const Op *)p[0].buf.pv, cnt,
                          (const B *)p[1].buf.pv, (U)p[1].buf.nLen,
                          (const B *)p[2].buf.pv, (U)p[2].buf.nLen,
                          (B *)p[3].buf.pv, (U)p[3].buf.nLen);
@@ -480,4 +554,10 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
     }
 
     return UNSUP;
+}
+
+__attribute__((visibility("default")))
+int qcom_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
+{
+    return baldur_htp_skel_handle_invoke(h, sc, p);
 }
