@@ -481,3 +481,10 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
 
     return UNSUP;
 }
+
+/* Keep the legacy FastRPC URI valid on boards with the original listener. */
+__attribute__((visibility("default")))
+int qcom_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
+{
+    return baldur_htp_skel_handle_invoke(h, sc, p);
+}

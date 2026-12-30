@@ -35,8 +35,8 @@
 #include "BaldurMilParser.h"
 #include "BaldurVirtAne.h"
 #include "BaldurANESession.h"
-#include "../BaldurCdsp/HexagonTarget.h"
-#include "../BaldurHTP/bh.h"
+#include "../QcomCdsp/HexagonTarget.h"
+#include "../QcomHtp/bh.h"
 
 namespace {
 

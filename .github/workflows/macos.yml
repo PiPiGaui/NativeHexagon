@@ -25,8 +25,10 @@ jobs:
           echo "Host: $(uname -m) on macOS $(sw_vers -productVersion)"
           sh scripts/build-baldur-cdsp-userspace.sh
           sh scripts/build-baldur-ane-daemon.sh
+          sh scripts/build-native-ane-daemon.sh
+          plutil -lint package/NativeANE/*.plist
           for file in out/cdsp-userspace/{libcdsprpc.dylib,cdsp-smoke,htp-smoke} \
-                      out/ane-userspace/{baldur-aned,baldur-ane-compare}; do
+                      out/ane-userspace/{baldur-aned,baldur-ane-compare,native-aned,native-ane-compare}; do
             arch=$(xcrun lipo -archs "$file")
             echo "$file: $arch"
             test "$arch" = arm64
@@ -36,8 +38,10 @@ jobs:
         shell: bash
         run: |
           flags=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-          htp=package/BaldurHTP
-          ane=package/BaldurANE
+          clang "${flags[@]}" scripts/check-htp-names.c -framework IOKit -framework CoreFoundation -o out/check-names
+          out/check-names
+          htp=package/QcomHtp
+          ane=package/NativeANE
           clang "${flags[@]}" "$htp"/{kernels,skel_entry,check_baldur_htp}.c -o out/check-htp
           out/check-htp
           clang++ -std=c++20 "${flags[@]}" "$ane"/{BaldurMilLowering,test_baldur_mil_lowering}.cpp -o out/check-lowering
@@ -60,4 +64,10 @@ jobs:
         run: |
           for arch in v73 v81; do
             HEXAGON_ARCH="$arch" sh scripts/build-baldur-htp.sh
+            HEXAGON_ARCH="$arch" sh scripts/build-qcom-htp.sh
+            for module in out/htp-"$arch"/lib{qcom,baldur}_htp_skel.so; do
+              for name in qcom baldur; do
+                readelf --dyn-syms -W "$module" | grep -E "GLOBAL +DEFAULT +[0-9]+ +${name}_htp_skel_handle_invoke$"
+              done
+            done
           done

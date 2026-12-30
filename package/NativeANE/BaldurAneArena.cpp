@@ -1,5 +1,5 @@
 #include "BaldurAneArena.h"
-#include "../BaldurCdsp/BaldurCdspAbi.h"
+#include "../QcomCdsp/BaldurCdspAbi.h"
 #include <algorithm>
 #include <new>
 #include <stdexcept>

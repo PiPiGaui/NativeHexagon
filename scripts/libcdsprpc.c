@@ -23,8 +23,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../package/BaldurCdsp/BaldurCdspAbi.h"
-#include "../package/BaldurCdsp/HexagonTarget.h"
+#include "../package/QcomCdsp/BaldurCdspAbi.h"
+#include "../package/QcomCdsp/HexagonTarget.h"
 
 #define AEE_SUCCESS      0
 #define AEE_EFAILED      1
@@ -241,13 +241,28 @@ load_htp_image(const char *name, struct baldur_host_image *im)
 }
 
 static int
+load_registered_htp(struct baldur_host_image *skel)
+{
+	char path[64];
+	static const char *const names[] = { "libqcom_htp_skel.so", "libbaldur_htp_skel.so" };
+	/* Search both names under the target first, then flat installations.
+	 * Do not hide corrupt or wrong-architecture files behind a fallback. */
+	for (unsigned flat = 0; flat < 2; ++flat) {
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+			snprintf(path, sizeof(path), "v%u/%s", g_target->arch, names[i]);
+			int rc = load_htp_image(flat ? names[i] : path, skel);
+			if (rc != AEE_ENOSUCH) return rc;
+		}
+	}
+	return AEE_ENOSUCH;
+}
+
+static int
 start_listener_locked(void)
 {
 	struct baldur_host_image skel, ggml;
 	char path[64];
-	snprintf(path, sizeof(path), "v%u/libbaldur_htp_skel.so", g_target->arch);
-	int ra = load_htp_image(path, &skel);
-	if (ra == AEE_ENOSUCH) ra = load_htp_image("libbaldur_htp_skel.so", &skel);
+	int ra = load_registered_htp(&skel);
 	snprintf(path, sizeof(path), "libggml-htp-v%u.so", g_target->arch);
 	int rb = load_htp_image(path, &ggml);
 	if (ra != AEE_SUCCESS && rb != AEE_SUCCESS) {
@@ -732,7 +747,7 @@ int remote_handle64_close(remote_handle64 h)
 }
 
 #ifdef BALDUR_HTP_SMOKE
-#include "../package/BaldurHTP/bh.h"
+#include "../package/QcomHtp/bh.h"
 int main(void)
 {
 	struct remote_rpc_control_unsigned_module cfg = { .domain = 3, .enable = 1 };
